@@ -205,16 +205,11 @@ class TaskCode(Task):
                     return result
             return ""  # No function found in any code block
 
-        # If no code blocks found, try to find the last function definition in the text
         text = text.strip()
         if text.startswith("```") or text.startswith("`"):
             text = text[text.find("\n"):].strip()
-        import_idx = text.rfind("import")
-        def_idx = text.rfind("def")
-        start_idx = import_idx if import_idx >= 0 else def_idx
-        if start_idx >= 0:
-            text = text[start_idx:]
-        return self._extract_function_from_code(text)
+        # Allow an introduction and a correction without retrying every line.
+        return self._extract_function_from_code(text, preamble_retries=2)
 
     def _add_parent_info(self, node, parent=None):
         """Add parent information to all nodes in the AST."""
@@ -222,39 +217,20 @@ class TaskCode(Task):
         for child in ast.iter_child_nodes(node):
             self._add_parent_info(child, node)
 
-    def _extract_function_from_code(self, code: str) -> str:
-        """Helper method to extract function from pure Python code using AST."""
+    def _extract_function_from_code(self, code: str, *, preamble_retries: int = 0) -> str:
+        """Extract the last top-level function without moving its local imports."""
         try:
-            # Parse the code
             tree = ast.parse(code)
-
-            # Add parent information to all nodes
-            self._add_parent_info(tree)
-
-            # Find all import statements
-            import_nodes = [node for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))]
-            imports = []
-            for node in import_nodes:
-                imports.append(ast.unparse(node))
-
-            # Find all function definitions
-            function_nodes = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]
-
-            if not function_nodes:
-                return ""  # No functions found
-
-            # Get the last function definition that is at the top level
-            last_function = None
-            for node in reversed(function_nodes):
-                # Check if the parent is the module (top level)
-                if isinstance(node.parent, ast.Module):
-                    last_function = node
-                    break
-
+            last_function = next(
+                (node for node in reversed(tree.body) if isinstance(node, ast.FunctionDef)), None
+            )
             if not last_function:
-                return ""  # No top-level functions found
+                return ""
 
-            # Get thec source lines from the original text
+            imports = [
+                ast.unparse(node) for node in tree.body
+                if isinstance(node, (ast.Import, ast.ImportFrom))
+            ]
             source_lines = code.splitlines()
 
             # Function spans from its first line to the last line of its body
@@ -271,6 +247,22 @@ class TaskCode(Task):
             if imports:
                 return '\n'.join(imports) + '\n\n' + function_text
             return function_text
+        except SyntaxError as error:
+            if not preamble_retries or not error.lineno:
+                return ""
+
+            # Look for a new answer after the error, including "Answer: import ...".
+            tail = "\n".join(code.splitlines()[error.lineno - 1:])
+            statement = re.compile(
+                r"(?m)(?:^[ \t]*|:[ \t]+)"
+                r"(?P<code>from[ \t]+\S+[ \t]+import\b|import[ \t]+|def[ \t]+|@\w)"
+            )
+            match = statement.search(tail, 1)
+            if not match:
+                return ""
+            return self._extract_function_from_code(
+                tail[match.start("code"):], preamble_retries=preamble_retries - 1
+            )
         except Exception:
             return ""
 
